@@ -1,0 +1,284 @@
+可以，我给你整理成一份清晰的故障排查总结。
+
+# Ubuntu 访问 Windows Home Server 共享目录问题总结
+
+## 1. 问题现象
+
+一开始 Ubuntu 无法正常访问 Windows Home Server（WHS）的共享目录。
+虽然网络层面已经能连通 WHS 的 `445` 端口，但使用 `smbclient` 或挂载 CIFS 共享时出现了问题。
+
+最初暴露出的几个现象是：
+
+* `445` 端口可达，说明网络和防火墙基本没问题
+* `smbclient` 报协议协商相关错误
+* 后来 `mount -t cifs` 又报缺少 helper program
+* 再后来虽然能挂载，但普通用户没有写权限
+
+所以这不是单一问题，而是**分了几层**：
+
+1. 协议兼容问题
+2. Ubuntu 缺少 CIFS 工具
+3. 挂载参数不规范
+4. 本地 uid/gid 权限映射问题
+
+---
+
+## 2. 原因分析
+
+### Candidate 1：WHS 太老，只支持 SMB1
+
+Windows Home Server 属于比较老的系统，现代 Ubuntu / Samba 默认更偏向 SMB2/SMB3。
+因此访问这种老机器时，通常需要显式指定：
+
+```bash
+vers=1.0
+```
+
+也就是强制使用 SMB1。
+
+这也是为什么 Mac 能访问、Ubuntu 一开始不顺利：
+macOS 有时会自动兼容更多旧协议，而 Ubuntu 默认更严格。
+
+---
+
+### Candidate 2：Ubuntu 没安装 CIFS 挂载工具
+
+报错里有一句很关键：
+
+```bash
+you might need a /sbin/mount.<type> helper program
+```
+
+这通常说明系统没有安装：
+
+```bash
+cifs-utils
+```
+
+没有这个包，Ubuntu 就无法使用 `mount -t cifs` 正常挂载 Windows 共享。
+
+解决办法是：
+
+```bash
+sudo apt update
+sudo apt install cifs-utils
+```
+
+---
+
+### Candidate 3：挂载参数写法不对
+
+一开始使用了类似：
+
+```bash
+-o danny,vers=1.0
+```
+
+这种写法不规范。
+正确写法应该明确写成：
+
+```bash
+-o username=danny,vers=1.0
+```
+
+如果需要密码，则写：
+
+```bash
+-o username=danny,password=你的密码,vers=1.0
+```
+
+---
+
+### Candidate 4：挂载成功后没有写权限
+
+后来共享已经可以挂载了，但普通用户无法写入。
+通过检查发现：
+
+```bash
+//10.0.0.162/Public on /mnt/whs type cifs (...,uid=0,gid=0,file_mode=0755,dir_mode=0755,...)
+```
+
+以及：
+
+```bash
+drwxr-xr-x root root /mnt/whs
+touch: Permission denied
+```
+
+这说明问题已经不在 WHS 服务器本身，而在 **Ubuntu 本地挂载后的权限映射**：
+
+* CIFS 把共享映射成了 `root:root`
+* 普通用户只有读权限，没有写权限
+
+所以本质上是 **uid/gid 映射错误**。
+
+---
+
+## 3. 最终解决办法
+
+最后可写的关键在于：
+**重新挂载时，把共享映射给 Ubuntu 当前用户。**
+
+核心参数包括：
+
+```bash
+uid=$(id -u),gid=$(id -g)
+```
+
+并且配合：
+
+```bash
+file_mode=0666,dir_mode=0777,noperm
+```
+
+例如最终有效的挂载思路是：
+
+```bash
+sudo mount -t cifs //10.0.0.162/Public /mnt/whs \
+  -o username=danny,password='你的WHS密码',vers=1.0,rw,uid=$(id -u),gid=$(id -g),file_mode=0666,dir_mode=0777,noperm
+```
+
+这样之后，普通用户就可以正常写入了。
+
+---
+
+## 4. 整个排查过程的逻辑
+
+### 第一步：确认不是网络问题
+
+通过连接 `445` 端口，确认：
+
+* WHS 在线
+* IP 没问题
+* SMB 服务端口开着
+
+所以不是“网络不通”。
+
+---
+
+### 第二步：确认不是 Samba 全局配置写坏了
+
+查看 `/etc/samba/smb.conf` 后发现，没有显式 protocol 配置。
+所以问题不是本地 Samba 配置冲突，而更像是：
+
+* 老 WHS 协议太旧
+* Ubuntu 默认不兼容
+* 或命令行参数协商不匹配
+
+---
+
+### 第三步：解决 CIFS 挂载工具缺失
+
+通过安装 `cifs-utils`，解决了“根本不能 mount.cifs”的问题。
+
+---
+
+### 第四步：解决协议兼容问题
+
+通过指定：
+
+```bash
+vers=1.0
+```
+
+适配了老的 Windows Home Server。
+
+---
+
+### 第五步：解决权限映射问题
+
+虽然共享已经成功挂载，但普通用户没有写权限。
+查看 `mount` 输出后发现共享被映射成了 `root:root`，于是通过指定：
+
+* `uid`
+* `gid`
+* `file_mode`
+* `dir_mode`
+* `noperm`
+
+最终恢复了可写。
+
+---
+
+## 5. 开机自动挂载的做法
+
+为了让 Ubuntu 开机自动挂载 WHS 目录，最后建议把规则写入：
+
+```bash
+/etc/fstab
+```
+
+### 什么是 `fstab`
+
+`fstab` 是 Linux 的文件系统挂载表。
+系统开机时，会根据这个文件自动挂载本地磁盘、U 盘、网络共享等。
+
+路径是：
+
+```bash
+/etc/fstab
+```
+
+---
+
+### 推荐做法：使用凭据文件
+
+不要把用户名密码直接写在 `fstab` 里。
+更稳妥的方法是创建一个凭据文件，例如：
+
+```bash
+/root/.smb-whs-cred
+```
+
+内容：
+
+```ini
+username=danny
+password=你的WHS密码
+```
+
+然后设置权限：
+
+```bash
+sudo chmod 600 /root/.smb-whs-cred
+```
+
+---
+
+### 推荐的 `fstab` 写法
+
+例如：
+
+```fstab
+//10.0.0.162/Public /mnt/whs cifs credentials=/root/.smb-whs-cred,vers=1.0,rw,uid=1000,gid=1000,file_mode=0666,dir_mode=0777,noperm,_netdev,x-systemd.automount,nofail 0 0
+```
+
+---
+
+## 6. 最终结论
+
+这个问题的根源并不是单纯“Ubuntu 不能访问 Windows Home Server”，而是几个兼容性问题叠加在一起：
+
+### 候选总结 1
+
+**WHS 太老，只支持 SMB1**
+所以 Ubuntu 端必须显式指定 `vers=1.0`。
+
+### 候选总结 2
+
+**Ubuntu 缺少 CIFS 工具**
+安装 `cifs-utils` 后，挂载功能才完整可用。
+
+### 候选总结 3
+
+**共享挂载后的本地权限映射错误**
+虽然服务器允许访问，但 CIFS 把目录映射成了 `root:root`，导致普通用户无法写入。
+通过指定 `uid/gid` 和权限参数后，问题解决。
+
+---
+
+## 一句话总结
+
+**这次问题最终不是网络问题，也不完全是 Windows 权限问题，而是“老 WHS 的 SMB1 兼容 + Ubuntu 缺少 cifs-utils + CIFS 挂载后的本地权限映射错误”共同导致的。**
+
+如果你要，我下一条可以把这个总结再压缩成一版 **适合保存到笔记里的操作手册版**。
